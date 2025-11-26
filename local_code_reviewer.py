@@ -280,7 +280,7 @@ def create_pdf(patch_name, patch_content, comments_data, comment_file_path):
 
 
 # --- Streamlit 介面邏輯 ---
-st.title("🕵️ Local Patch Reviewer (Patch Location Commenting) V21 (Syntax Error Fixed)")
+st.title("🕵️ Local Patch Reviewer (Patch Location Commenting) V22 (Spacing Fixed)")
 
 # 設置 Session State
 if 'comments' not in st.session_state: st.session_state.comments = {"general": "", "files": {}}
@@ -413,6 +413,18 @@ if current_patch_path:
                         font-size: 14px;
                     }
 
+                    /* V22 FIX: 移除 st.columns 產生的垂直間距，讓行緊密排列 */
+                    div[data-testid="stHorizontalBlock"] {
+                        margin-top: -8px; /* 負上邊距 */
+                        margin-bottom: -8px; /* 負下邊距 */
+                        padding: 0;
+                    }
+                    /* 確保按鈕和程式碼的 DIV 內部沒有多餘空間 */
+                    div[data-testid*="stMarkdownContainer"] {
+                        margin: 0 !important;
+                        padding: 0 !important;
+                    }
+
                     /* 樣式化 Line Number Button */
                     div[data-testid*="stHorizontalBlock"] > div:first-child button {
                         /* 將按鈕背景設為透明，邊框和陰影去除 */
@@ -507,6 +519,7 @@ if current_patch_path:
                         has_comment = unique_comment_key in st.session_state.comments["files"][file_path]
 
                         # --- 渲染程式碼行 (開始) ---
+                        # 這是導致間距的元件
                         line_col1, line_col2 = st.columns([0.5, 5.5], gap="small")
 
                         with line_col1: # 顯示行號 (點擊區域/Patch Marker)
@@ -529,6 +542,7 @@ if current_patch_path:
 
                         with line_col2: # 顯示程式碼
                             line_content = f'{prefix} {html.escape(line.value)}'
+                            # V22: 確保內容 DIV 內部 padding/margin 最小化
                             style = f"background-color: {bg}; padding: 2px 5px; font-family: monospace; color: {color}; font-size: 0.8rem; white-space: pre;"
                             if is_active:
                                  style += "border: 1px solid #007bff; border-left: none;"
