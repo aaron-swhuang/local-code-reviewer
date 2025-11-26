@@ -77,13 +77,19 @@ def save_comments(patch_path, comments_data):
 # --- 獨立的評論點擊處理函數 ---
 def set_active_comment_line(comment_key, file_path, line_num):
     """設置當前活躍的評論行，並載入舊值到輸入框"""
+
+    # 如果點擊的是當前活躍的行，則取消激活
+    if st.session_state.active_comment_key == comment_key:
+        st.session_state.active_comment_key = None
+        # 注意： Streamlit 必須 Rerun 才能更新 UI 狀態
+        st.rerun()
+        return
+
     st.session_state.active_comment_key = comment_key
     
     # 載入現有評論到輸入框
     line_num_str = str(line_num)
-    if file_path not in st.session_state.comments["files"]:
-        st.session_state.comments["files"][file_path] = {}
-
+    st.session_state.comments.setdefault("files", {}).setdefault(file_path, {})
     existing_comment = st.session_state.comments["files"][file_path].get(line_num_str, "")
     
     # 設置一個專門用於 inline text_area 的 key value
@@ -92,7 +98,11 @@ def set_active_comment_line(comment_key, file_path, line_num):
     # 每次點擊都更新 form key counter，確保 UI 能夠正確響應
     st.session_state.comment_form_key_counter += 1
     
+    # 觸發 Rerun 以顯示/更新評論輸入框
+    st.rerun()
+
 # --- PDF 函式 (略) ---
+# 【更新】：修改 create_pdf 接受 patch_content 而不是 filename
 def get_font_path():
     """嘗試尋找系統中的中文字型 (專門解決 ReportLab PostScript Outline 錯誤)"""
     system = platform.system()
@@ -102,45 +112,30 @@ def get_font_path():
         return "/System/Library/Fonts/PingFang.ttc"
     else: 
         # Linux / Unix
-        # 這些是 ReportLab 兼容性較好的 CJK 字型路徑
         linux_paths = [
-            # 1. 兼容性強的文泉驛正黑 TTF (首選)
             "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttf", 
-            # 2. 兼容性強的文泉驛微米黑 TTF
             "/usr/share/fonts/truetype/wqy/wqy-microhei.ttf", 
-            # 3. 另一個常見的 Noto CJK 路徑 (希望是兼容的 TTF)
             "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-            # 4. 文泉驛正黑 TTC
-            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.tc",
         ]
-        # 注意：我們已經移除導致 "不支援後記大綱" 錯誤的特定路徑：
-        # /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
-        
         for path in linux_paths:
             if os.path.exists(path): return path
         return None
 
-def create_pdf(patch_path, comments_data):
-    """將 Patch 與 Comment 轉換為 PDF binary"""
+def create_pdf(patch_name, patch_content, comments_data, comment_file_path):
+    """將 Patch 內容與 Comment 轉換為 PDF binary"""
     font_path = get_font_path()
     font_name = 'ChineseFont' # ReportLab 註冊名稱
     
     if font_path and os.path.exists(font_path):
         try:
-            # 1. 顯式註冊字型 (最穩定的 CJK 處理方式)
             if font_name not in pdfmetrics.getRegisteredFontNames():
                 pdfmetrics.registerFont(TTFont(font_name, font_path))
-            
-            # 2. 確保中文字型可作為標準字型使用
-            # 註冊後，我們在 CSS 中直接使用 font-family: 'ChineseFont'
-            
         except Exception as e:
-            # 由於我們已知 ReportLab 在某些 TTC 檔案上會失敗，這裡會顯示確切的失敗原因
             st.error(f"ReportLab 字型註冊失敗 ({font_path})。請檢查 ReportLab 相容性或權限。錯誤: {e}")
             return None
     else:
         st.warning(f"警告：未找到中文字型，PDF 中文字可能顯示為亂碼或方塊。嘗試路徑: {font_path}")
-        # 如果找不到字型，則使用一個不存在的假路徑，讓 CSS 只能使用 sans-serif
         font_path = "" 
 
     css = f"""
@@ -163,9 +158,13 @@ def create_pdf(patch_path, comments_data):
     </style>
     """
     
-    patch = PatchSet.from_filename(patch_path)
-    patch_name = os.path.basename(patch_path)
-    
+    # 從內容載入 PatchSet
+    try:
+        patch = PatchSet.from_string(patch_content)
+    except Exception as e:
+        st.error(f"PDF 產生失敗：無法解析 Patch 內容。錯誤: {e}")
+        return None
+
     html_content = f"<html><head>{css}</head><body>"
     html_content += f"<h1>Patch Review Report: {patch_name}</h1>"
     
@@ -236,7 +235,7 @@ def create_pdf(patch_path, comments_data):
 
 
 # --- Streamlit 介面邏輯 ---
-st.title("🕵️ Local Patch Reviewer (Inline Commenting) V12")
+st.title("🕵️ Local Patch Reviewer (Patch Location Commenting) V14") # 版本號更新
 
 # 設置 Session State
 if 'comments' not in st.session_state: st.session_state.comments = {"general": "", "files": {}}
@@ -252,22 +251,42 @@ if not os.path.exists(PATCH_DIR):
 
 patch_files = get_all_patches(PATCH_DIR)
 
-if not patch_files:
-    st.info("目前資料夾中沒有 Patch 檔案。")
-else:
+# --- 新增/更新：Patch 檔案選擇邏輯 ---
+current_patch_name = None
+current_patch_path = None # 用於儲存評論的 JSON 檔案路徑
+patch_content = None
+
+# 1. 檔案上傳器 (優先選項)
+uploaded_file = st.sidebar.file_uploader("或上傳 Patch 檔案 (.patch/.diff)", type=['patch', 'diff'])
+
+if uploaded_file is not None:
+    patch_content = uploaded_file.read().decode('utf-8')
+    current_patch_name = uploaded_file.name
+    # 評論檔案儲存路徑：使用 PATCH_DIR + 檔名，以確保上傳的檔案評論也能保留
+    current_patch_path = os.path.join(PATCH_DIR, current_patch_name)
+
+# 2. 資料夾選擇 (只有在上傳器沒有檔案時才顯示)
+elif patch_files:
     rel_paths = [os.path.relpath(p, PATCH_DIR) for p in patch_files]
     current_patch_hash = hash(tuple(patch_files))
     
-    selected_rel_path = st.sidebar.selectbox("選擇 Patch 檔案", rel_paths, key=current_patch_hash)
-    selected_path = os.path.join(PATCH_DIR, selected_rel_path)
+    selected_rel_path = st.sidebar.selectbox("或從資料夾選擇 Patch 檔案", rel_paths, key=current_patch_hash)
+    current_patch_path = os.path.join(PATCH_DIR, selected_rel_path)
+    current_patch_name = selected_rel_path
 
-    if st.session_state.current_path != selected_path:
-        st.session_state.comments = load_comments(selected_path)
-        st.session_state.current_path = selected_path
+    # 從硬碟讀取 Patch 內容
+    with open(current_patch_path, 'r', encoding='utf-8') as f:
+        patch_content = f.read()
+
+# --- 核心邏輯：根據選擇/上傳的檔案設定狀態 ---
+if current_patch_path:
+    if st.session_state.current_path != current_patch_path:
+        st.session_state.comments = load_comments(current_patch_path)
+        st.session_state.current_path = current_patch_path
         st.session_state.active_comment_key = None 
 
     # --- 介面佈局 (頂部) ---
-    st.markdown(f"### Reviewing: `{selected_rel_path}`")
+    st.markdown(f"### Reviewing: `{current_patch_name}`")
     
     col1, col2 = st.columns([3, 1])
     
@@ -281,215 +300,234 @@ else:
     with col2:
         st.markdown("#### Actions")
         # 2. 儲存按鈕 
-        # 修正: 更改標籤以更明確地表示這是最終寫入檔案的動作
         if st.button("💾 Save All", type="primary"): 
             
             # **確保捕捉正在編輯的評論 (如果有的話)**
             if st.session_state.active_comment_key:
+                # 由於我們只在 Save All 這裡處理，確保評論寫入主結構
                 file_path, line_num = st.session_state.active_comment_key.split('::')
                 input_key = f"inline_input_{st.session_state.active_comment_key}"
                 
-                # 從 Session State 讀取 Text Area 的當前值
                 if input_key in st.session_state:
                     current_input_value = st.session_state[input_key] 
-                    
-                    # 寫入主評論結構 
                     st.session_state.comments.setdefault("files", {}).setdefault(file_path, {})[line_num] = current_input_value
                     
                 st.session_state.active_comment_key = None # 儲存後清除激活狀態
                 
             # 寫入檔案 (此處會進行清理並更新 Session State)
-            save_comments(selected_path, st.session_state.comments)
+            save_comments(current_patch_path, st.session_state.comments)
         
         # 3. PDF 下載按鈕 
         st.markdown("---")
         if st.button("📑 準備 PDF"):
-            pdf_data = create_pdf(selected_path, st.session_state.comments)
+            # 傳遞 patch name, content, data, 和 path
+            pdf_data = create_pdf(current_patch_name, patch_content, st.session_state.comments, current_patch_path)
             
             if pdf_data:
-                file_name = os.path.basename(selected_path) + ".review.pdf"
+                file_name = current_patch_name + ".review.pdf"
                 st.download_button(label="⬇️ 下載 PDF 報告", data=pdf_data, file_name=file_name, mime="application/pdf")
             else:
                 st.error("PDF 生成失敗，請檢查字型路徑或 ReportLab 權限。")
 
     st.divider()
     
-    # ***視覺輔助：警告用戶頁面會重新載入***
-    if st.session_state.active_comment_key:
-        st.info("⚠️ 評論操作會重新載入頁面並可能自動捲動。評論框應在點擊行下方，請向下檢查。")
-
-    
     # 初始化全局計數器
     global_line_counter = 0
 
     # --- 4. 點擊評論區塊 (Diff Viewer) ---
-    try:
-        patch = PatchSet.from_filename(selected_path)
+    # 只有當 patch_content 存在時才進行渲染
+    if patch_content:
+        try:
+            # 從內容載入 PatchSet
+            patch = PatchSet.from_string(patch_content)
         
-        # 使用自訂 CSS 隱藏 Streamlit 按鈕的默認樣式，使其看起來像 Line Number
-        st.markdown("""
-            <style>
-                /* 全域調整 Streamlit 內容字體大小 */
-                html, body, [data-testid="stAppViewContainer"] {
-                    font-size: 14px; /* 基礎文字縮小 */
-                }
-                
-                /* 讓 Line Number 按鈕看起來像是普通的文字，但有 pointer */
-                div[data-testid*="stHorizontalBlock"] > div:first-child button {
-                    background-color: transparent !important;
-                    border: none !important;
-                    color: inherit !important;
-                    box-shadow: none !important;
-                    padding: 0 !important;
-                    margin: 0 !important;
-                    font-family: monospace;
-                    cursor: pointer; 
-                    font-weight: normal;
-                    display: block; /* 讓按鈕佔滿容器寬度，更容易點擊 */
-                    width: 100%;
-                    text-align: right;
-                    font-size: 13px; /* 行號字體也稍微縮小 */
-                }
-                /* 移除按鈕 Hover 效果 */
-                div[data-testid*="stHorizontalBlock"] > div:first-child button:hover {
-                    text-decoration: underline;
-                }
-            </style>
-        """, unsafe_allow_html=True)
+            # 使用自訂 CSS 隱藏 Streamlit 按鈕的默認樣式，使其看起來像 Line Number
+            st.markdown("""
+                <style>
+                    /* 全域調整 Streamlit 內容字體大小 */
+                    html, body, [data-testid="stAppViewContainer"] {
+                        font-size: 14px;
+                    }
+                    
+                    /* 樣式化 Line Number Button */
+                    div[data-testid*="stHorizontalBlock"] > div:first-child button {
+                        /* 將按鈕背景設為透明，邊框和陰影去除 */
+                        background-color: transparent !important;
+                        border: none !important;
+                        box-shadow: none !important;
+                        padding: 0 !important;
+                        margin: 0 !important;
+                        
+                        /* 讓它看起來像一個可點擊的標記 */
+                        cursor: pointer;
+                        font-weight: bold; /* 加粗顯示行號 */
+                        display: flex; /* 使用 Flexbox 確保圖釘和文字對齊 */
+                        justify-content: flex-end; /* 將內容推到右側 */
+                        align-items: center;
+                        width: 100%;
+                        text-align: right;
+                        font-size: 13px;
+                        color: #4a90e2 !important; /* 給予點擊顏色 */
+                        line-height: 1.2;
+                    }
+                    
+                    /* 移除按鈕 Hover 效果，使用下劃線強調 */
+                    div[data-testid*="stHorizontalBlock"] > div:first-child button:hover {
+                        text-decoration: underline;
+                    }
+                    
+                    /* 評論框的優化樣式 */
+                    .comment-expander-box {
+                        background-color: #e8f4f8; /* 淺藍色背景 */
+                        border-left: 5px solid #007bff; /* 藍色邊條 */
+                        padding: 10px;
+                        margin-top: -10px;
+                        margin-bottom: 10px;
+                        border-radius: 0 5px 5px 0;
+                        font-size: 0.875rem;
+                    }
+                    .comment-expander-box strong {
+                        color: #007bff;
+                    }
+                    
+                </style>
+            """, unsafe_allow_html=True)
 
-        for patched_file in patch:
-            st.markdown(f"### 📄 File: `{patched_file.path}`")
-            file_path = patched_file.path
-            
-            if file_path not in st.session_state.comments["files"]:
-                st.session_state.comments["files"][file_path] = {}
-            
-            # 遍歷 Hunks
-            # 這裡我們不再依賴 i 和 j 的組合來產生唯一鍵，而是依賴 global_line_counter
-            for i, hunk in enumerate(patched_file): 
-                st.markdown(f"--- **Hunk @ L{hunk.source_start}** ---")
-                
-                for j, line in enumerate(hunk): 
-                    
-                    # Determine line type and commentability
-                    line_num_to_check = None
-                    can_comment = False
-                    
-                    if line.is_added or line.is_context:
-                        line_num_display = line.target_line_no # UI 顯示的行號
-                        line_num_storage = line.target_line_no # JSON 儲存的行號 (目標檔案)
-                        prefix = "+" if line.is_added else " "
-                        color = "green" if line.is_added else "gray"
-                        bg = "#e6ffec" if line.is_added else "#f8f9fa"
-                        
-                        can_comment = True
-                        line_num_to_check = str(line_num_storage)
-                        
-                    elif line.is_removed:
-                        line_num_display = line.source_line_no # UI 顯示的行號
-                        line_num_storage = line.source_line_no # JSON 儲存的行號 (原始檔案)
-                        prefix = "-"
-                        color = "red"
-                        bg = "#ffebe9"
-                        
-                        # Enable commenting on removed lines
-                        can_comment = True 
-                        line_num_to_check = str(line_num_storage)
-                        
-                    else:
-                        # 對於沒有行號的行 (例如 Hunk header)，不處理
-                        continue 
+            for patched_file in patch:
+                st.markdown(f"### 📄 File: `{patched_file.path}`")
+                file_path = patched_file.path
 
-                    # Key for JSON storage (必須是文件中的唯一行號)
-                    comment_key_storage = f"{file_path}::{line_num_storage}" 
-                    
-                    # --- 關鍵修復：使用全局計數器確保 Streamlit Key 絕對唯一 ---
-                    button_key_unique_id = f"global_btn_{global_line_counter}"
-                    global_line_counter += 1
-                    # -----------------------------------------------------------
-                    
-                    is_active = (st.session_state.active_comment_key == comment_key_storage)
-                    
-                    # 檢查是否有已儲存的評論
-                    has_comment = line_num_to_check and line_num_to_check in st.session_state.comments["files"][file_path]
-                    
-                    # --- 渲染程式碼行 (開始) ---
-                    line_col1, line_col2 = st.columns([0.6, 5], gap="small") 
+                st.session_state.comments["files"].setdefault(file_path, {})
 
-                    with line_col1: # 顯示行號 (現已包含點擊邏輯)
+                # 遍歷 Hunks
+                for i, hunk in enumerate(patched_file):
+                    st.markdown(f"--- **Hunk @ L{hunk.source_start}** ---")
+
+                    for j, line in enumerate(hunk):
                         
-                        if can_comment:
-                            # 決定按鈕標籤： Line Number + 狀態圖示
-                            status_icon = "✏️" if has_comment else "💬"
-                            # Streamlit button 必須有一個 label
-                            button_label = f'{status_icon} {line_num_display:0>4}'
+                        # Determine line type and commentability
+                        line_num_to_check = None
+                        can_comment = False
+
+                        if line.is_added or line.is_context:
+                            line_num_display = line.target_line_no
+                            line_num_storage = line.target_line_no
+                            prefix = "+" if line.is_added else " "
+                            color = "green" if line.is_added else "gray"
+                            bg = "#e6ffec" if line.is_added else "#f8f9fa"
                             
-                            st.button(
-                                button_label, 
-                                key=button_key_unique_id, # 使用全局唯一鍵
-                                help="點擊以新增/編輯此行的評論",
-                                on_click=set_active_comment_line, 
-                                args=(comment_key_storage, file_path, line_num_storage) # 傳遞 JSON 儲存的鍵
-                            )
+                            can_comment = True
+                            line_num_to_check = str(line_num_storage)
+                            
+                        elif line.is_removed:
+                            line_num_display = line.source_line_no
+                            line_num_storage = line.source_line_no
+                            prefix = "-"
+                            color = "red"
+                            bg = "#ffebe9"
+                            
+                            can_comment = True
+                            line_num_to_check = str(line_num_storage)
+
                         else:
-                            # 非可評論行（如移除行），只顯示行號文字
-                            st.markdown(f'<div style="background-color: {bg}; padding: 2px 0; font-family: monospace; color: {color}; text-align: right;">{line_num_display:0>4} |</div>', unsafe_allow_html=True)
-                    
-                    with line_col2: # 顯示程式碼
-                        line_content = f'{prefix} {html.escape(line.value)}'
-                        # ***修正: 新增 white-space: pre; 以保留程式碼縮排***
-                        style = f"background-color: {bg}; padding: 2px 5px; font-family: monospace; color: {color}; font-size: 0.8rem; white-space: pre;"
-                        if is_active:
-                             style += "border: 1px solid #007bff;" # 高亮激活行
-                        st.markdown(f'<div style="{style}">{line_content}</div>', unsafe_allow_html=True)
-                            
-                    # --- 渲染 INLINE 評論區 (關鍵位置) ---
-                    if is_active:
-                        # 顯示評論輸入框
-                        with st.expander(f"**📝 評論 Line {line_num_storage}**", expanded=True):
-                            
-                            active_file_path, active_line_num = st.session_state.active_comment_key.split('::')
-                            comment_input_key = f"inline_input_{comment_key_storage}"
+                            continue
 
-                            # 使用唯一的 Form Key (仍然需要確保在整個應用中唯一，所以保留 counter)
-                            with st.form(key=f'inline_form_{button_key_unique_id}_{st.session_state.comment_form_key_counter}'):
+                        # Key for JSON storage
+                        comment_key_storage = f"{file_path}::{line_num_storage}"
+
+                        # --- 關鍵修復：使用全局計數器確保 Streamlit Key 絕對唯一 ---
+                        button_key_unique_id = f"global_btn_{global_line_counter}"
+                        global_line_counter += 1
+                        # -----------------------------------------------------------
+
+                        is_active = (st.session_state.active_comment_key == comment_key_storage)
+
+                        # 檢查是否有已儲存的評論
+                        has_comment = line_num_to_check and line_num_to_check in st.session_state.comments["files"][file_path]
+
+                        # --- 渲染程式碼行 (開始) ---
+                        # 保持兩欄，但使用更小的比例來強調程式碼
+                        line_col1, line_col2 = st.columns([0.5, 5.5], gap="small")
+
+                        with line_col1: # 顯示行號 (點擊區域/Patch Marker)
+
+                            if can_comment:
+                                # 決定按鈕標籤： Line Number + 狀態圖示
+                                status_icon = "📌" if has_comment else "➕"
+                                button_label = f'{status_icon} {line_num_display:0>4}'
                                 
-                                # Text Area 的值已通過 set_active_comment_line 載入
-                                st.text_area(
-                                    "輸入您的評論：", 
-                                    key=comment_input_key, # 綁定到 Session State
-                                    height=100,
-                                    label_visibility="collapsed"
+                                st.button(
+                                    button_label,
+                                    key=button_key_unique_id,
+                                    help="點擊以在該位置新增/編輯評論 (即選擇 Patch 位置)",
+                                    on_click=set_active_comment_line,
+                                    args=(comment_key_storage, file_path, line_num_storage)
                                 )
+                            else:
+                                # 非可評論行，只顯示行號文字
+                                # 為了對齊，這裡必須使用與按鈕相同的 line-height
+                                st.markdown(f'<div style="background-color: {bg}; padding: 2px 0; font-family: monospace; color: {color}; text-align: right; font-size: 13px; line-height: 1.2;">{line_num_display:0>4}</div>', unsafe_allow_html=True)
 
-                                col_submit, col_cancel = st.columns([3, 8])
-                                
-                                with col_submit:
-                                    if st.form_submit_button("✅ 儲存並關閉", type="primary"):
-                                        new_comment = st.session_state[comment_input_key]
-                                        
-                                        # 寫入主結構 
-                                        st.session_state.comments.setdefault("files", {}).setdefault(active_file_path, {})[active_line_num] = new_comment
-                                        
-                                        # 清理並更新 Session State，確保 UI 立即反映變更
-                                        save_comments(selected_path, st.session_state.comments)
-                                        
-                                        st.session_state.active_comment_key = None # 關閉評論框
-                                        st.rerun()
-                                
-                                with col_cancel:
-                                    if st.form_submit_button("❌ 取消/關閉"):
-                                        st.session_state.active_comment_key = None # 只是關閉，不保存
-                                        st.rerun()
-                    
-                    # ***新增功能***：如果該行有評論且輸入框沒有開啟，則直接顯示評論
-                    elif has_comment:
-                        saved_comment = st.session_state.comments["files"][file_path][line_num_to_check]
-                        st.markdown(f"""
-                            <div style='background-color: #f0f8ff; border-left: 5px solid #007bff; padding: 5px 15px; margin-top: -10px; margin-bottom: 10px; border-radius: 0 5px 5px 0; font-size: 0.875rem;'>
-                                <strong>📝 評論:</strong> {html.escape(saved_comment)}
-                            </div>
-                        """, unsafe_allow_html=True)
+                        with line_col2: # 顯示程式碼
+                            line_content = f'{prefix} {html.escape(line.value)}'
+                            style = f"background-color: {bg}; padding: 2px 5px; font-family: monospace; color: {color}; font-size: 0.8rem; white-space: pre;"
+                            if is_active:
+                                 style += "border: 1px solid #007bff; border-left: none;" # 高亮激活行
+                            st.markdown(f'<div style="{style}">{line_content}</div>', unsafe_allow_html=True)
 
-    except Exception as e:
-        st.error(f"解析 Patch 失敗: {e}")
+                        # --- 渲染 INLINE 評論區 (關鍵位置) ---
+                        if is_active:
+
+                            # 顯示評論輸入框
+                            # 由於 Streamlit Expander 在 RERUN 後會收起，我們手動將其展開
+                            with st.expander(f"**📍 您選擇的 Patch 位置評論 Line {line_num_storage}**", expanded=True):
+                                
+                                active_file_path, active_line_num = st.session_state.active_comment_key.split('::')
+                                comment_input_key = f"inline_input_{comment_key_storage}"
+
+                                # 使用唯一的 Form Key (確保只有一個 form 被處理)
+                                with st.form(key=f'inline_form_{button_key_unique_id}_{st.session_state.comment_form_key_counter}'):
+
+                                    st.text_area(
+                                        "輸入您的評論：",
+                                        key=comment_input_key,
+                                        height=100,
+                                        label_visibility="collapsed"
+                                    )
+
+                                    col_submit, col_cancel = st.columns([3, 8])
+
+                                    with col_submit:
+                                        # 儲存並關閉的動作
+                                        if st.form_submit_button("✅ 儲存此 Patch 評論", type="primary"):
+                                            new_comment = st.session_state[comment_input_key]
+
+                                            # 寫入主結構
+                                            st.session_state.comments["files"][active_file_path][active_line_num] = new_comment
+
+                                            # 寫入檔案並更新 Session State
+                                            save_comments(current_patch_path, st.session_state.comments)
+
+                                            st.session_state.active_comment_key = None # 關閉評論框
+                                            st.rerun()
+
+                                    with col_cancel:
+                                        # 取消並關閉的動作 (不保存 input 的內容)
+                                        if st.form_submit_button("❌ 取消/關閉"):
+                                            st.session_state.active_comment_key = None
+                                            st.rerun()
+
+                        # ***新增功能***：如果該行有評論且輸入框沒有開啟，則直接顯示評論
+                        elif has_comment:
+                            saved_comment = st.session_state.comments["files"][file_path][line_num_to_check]
+                            st.markdown(f"""
+                                <div class='comment-expander-box'>
+                                    <strong>📌 已儲存 Patch 評論:</strong> {html.escape(saved_comment)}
+                                </div>
+                            """, unsafe_allow_html=True)
+
+        except Exception as e:
+            st.error(f"解析 Patch 內容失敗: {e}")
+
+else:
+    st.info("請上傳 Patch 檔案，或將其放置於 `./patches` 資料夾中。")
